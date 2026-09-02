@@ -112,3 +112,27 @@ test('disabling http basic auth is saved instantly', function () {
 
     expect((bool) $application->is_http_basic_auth_enabled)->toBeFalse();
 });
+
+test('long http basic auth password is saved and round-trips', function () {
+    // The password column must be able to hold the Laravel-encrypted value of
+    // any password the user can type. Encryption overhead pushes even a
+    // moderately long password past the old varchar(255) limit (#9643).
+    $longPassword = str_repeat('a', 200);
+    $application = createApplicationForHttpBasicAuth([
+        'http_basic_auth_username' => 'old-user',
+        'http_basic_auth_password' => 'old-pass',
+        'redirect' => 'both',
+    ]);
+
+    Livewire::test(General::class, ['application' => $application])
+        ->set('httpBasicAuthUsername', 'new-user')
+        ->set('httpBasicAuthPassword', $longPassword)
+        ->call('submit')
+        ->assertHasNoErrors();
+
+    $application->refresh();
+
+    expect($application->http_basic_auth_username)->toBe('new-user')
+        ->and($application->http_basic_auth_password)->toBe($longPassword)
+        ->and((bool) $application->is_http_basic_auth_enabled)->toBeTrue();
+});
