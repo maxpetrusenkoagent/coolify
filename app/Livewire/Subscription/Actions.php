@@ -32,6 +32,8 @@ class Actions extends Component
 
     public bool $refundAlreadyUsed = false;
 
+    public bool $refundLatestPayment = false;
+
     public string $billingInterval = 'monthly';
 
     public ?string $nextBillingDate = null;
@@ -66,9 +68,14 @@ class Actions extends Component
             return true;
         }
 
+        $previousServerLimit = (int) $this->server_limits;
         $result = (new UpdateSubscriptionQuantity)->execute(currentTeam(), $this->quantity);
 
         if ($result['success']) {
+            $this->auditSubscriptionChange('quantity_updated', [
+                'from_server_limit' => $previousServerLimit,
+                'to_server_limit' => $this->quantity,
+            ]);
             $this->server_limits = $this->quantity;
             $this->pricePreview = null;
             $this->dispatch('success', 'Server limit updated to '.$this->quantity.'.');
@@ -100,9 +107,10 @@ class Actions extends Component
             return 'Invalid password.';
         }
 
-        $result = (new RefundSubscription)->execute(currentTeam());
+        $result = app(RefundSubscription::class)->execute(currentTeam());
 
         if ($result['success']) {
+            $this->auditSubscriptionChange('refunded');
             $this->dispatch('success', 'Subscription refunded successfully.');
             $this->redirect(route('subscription.index'), navigate: true);
 
@@ -114,10 +122,27 @@ class Actions extends Component
         return true;
     }
 
-    public function cancelImmediately(string $password): bool|string
+    public function cancelImmediately(string $password, array $selectedActions = []): bool|string
     {
         if (! shouldSkipPasswordConfirmation() && ! Hash::check($password, auth()->user()->password)) {
             return 'Invalid password.';
+        }
+
+        if (in_array('refundLatestPayment', $selectedActions, true)) {
+            // Eligibility is re-validated server-side inside RefundSubscription::execute()
+            $result = app(RefundSubscription::class)->execute(currentTeam());
+
+            if ($result['success']) {
+                $this->auditSubscriptionChange('refunded');
+                $this->dispatch('success', 'Subscription refunded and cancelled successfully.');
+                $this->redirect(route('subscription.index'), navigate: true);
+
+                return true;
+            }
+
+            $this->dispatch('error', 'Something went wrong with the refund. Please <a href="'.config('constants.urls.contact').'" target="_blank" class="underline">contact us</a>.');
+
+            return true;
         }
 
         $team = currentTeam();
@@ -130,7 +155,7 @@ class Actions extends Component
         }
 
         try {
-            $stripe = new StripeClient(config('subscription.stripe_api_key'));
+            $stripe = app(StripeClient::class);
             $stripe->subscriptions->cancel($subscription->stripe_subscription_id);
 
             $subscription->update([
@@ -143,6 +168,8 @@ class Actions extends Component
             ]);
 
             $team->subscriptionEnded();
+
+            $this->auditSubscriptionChange('cancelled', ['cancel_at_period_end' => false]);
 
             \Log::info("Subscription {$subscription->stripe_subscription_id} cancelled immediately for team {$team->name}");
 
@@ -168,6 +195,7 @@ class Actions extends Component
         $result = (new CancelSubscriptionAtPeriodEnd)->execute(currentTeam());
 
         if ($result['success']) {
+            $this->auditSubscriptionChange('cancellation_scheduled', ['cancel_at_period_end' => true]);
             $this->dispatch('success', 'Subscription will be cancelled at the end of the billing period.');
 
             return true;
@@ -183,6 +211,7 @@ class Actions extends Component
         $result = (new ResumeSubscription)->execute(currentTeam());
 
         if ($result['success']) {
+            $this->auditSubscriptionChange('resumed');
             $this->dispatch('success', 'Subscription resumed successfully.');
 
             return true;
@@ -191,6 +220,24 @@ class Actions extends Component
         $this->dispatch('error', 'Something went wrong resuming the subscription. Please <a href="'.config('constants.urls.contact').'" target="_blank" class="underline">contact us</a>.');
 
         return true;
+    }
+
+    /**
+     * Record a user-triggered subscription change for the current team.
+     *
+     * @param  array<string, mixed>  $context
+     */
+    private function auditSubscriptionChange(string $action, array $context = []): void
+    {
+        $team = currentTeam();
+
+        auditLog("ui.subscription.{$action}", [
+            'team_id' => $team?->id,
+            'resource' => 'subscription',
+            'subscription_id' => $team?->subscription?->id,
+            'team_name' => $team?->name,
+            ...$context,
+        ]);
     }
 
     private function checkRefundEligibility(): void

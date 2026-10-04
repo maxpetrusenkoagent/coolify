@@ -4,6 +4,7 @@ namespace App\Livewire\Project\Database\Redis;
 
 use App\Actions\Database\StartDatabaseProxy;
 use App\Actions\Database\StopDatabaseProxy;
+use App\Livewire\Project\Shared\EnvironmentVariable\All;
 use App\Models\Server;
 use App\Models\StandaloneRedis;
 use App\Support\ValidationPatterns;
@@ -44,6 +45,8 @@ class General extends Component
     public string $redisPassword;
 
     public string $redisVersion;
+
+    public bool $isPasswordHiddenForMember = false;
 
     protected $listeners = [
         'envsUpdated' => 'refresh',
@@ -118,9 +121,11 @@ class General extends Component
         } catch (\Throwable $e) {
             return handleError($e, $this);
         }
+
+        $this->isPasswordHiddenForMember = auth()->user()?->isMember() ?? false;
     }
 
-    public function syncData(bool $toModel = false)
+    private function syncData(bool $toModel = false): void
     {
         if ($toModel) {
             $this->validate();
@@ -148,7 +153,8 @@ class General extends Component
             $this->customDockerRunOptions = $this->database->custom_docker_run_options;
             $this->redisVersion = $this->database->getRedisVersion();
             $this->redisUsername = $this->database->redis_username;
-            $this->redisPassword = $this->database->redis_password;
+            $canSeeCredentials = auth()->user()?->can('update', $this->database) ?? false;
+            $this->redisPassword = $canSeeCredentials ? $this->database->redis_password : '';
         }
     }
 
@@ -197,7 +203,7 @@ class General extends Component
         } catch (Exception $e) {
             return handleError($e, $this);
         } finally {
-            $this->dispatch('refreshEnvs');
+            $this->dispatch('refreshEnvs')->to(All::class);
         }
     }
 
@@ -228,6 +234,7 @@ class General extends Component
             }
             $this->dispatch('databaseUpdated');
         } catch (\Throwable $e) {
+            $this->authorize('update', $this->database);
             $this->isPublic = ! $this->isPublic;
             $this->syncData(true);
 

@@ -45,6 +45,8 @@ class General extends Component
 
     public ?string $customDockerRunOptions = null;
 
+    public bool $isPasswordHiddenForMember = false;
+
     protected function rules(): array
     {
         return [
@@ -119,9 +121,11 @@ class General extends Component
         } catch (Exception $e) {
             return handleError($e, $this);
         }
+
+        $this->isPasswordHiddenForMember = auth()->user()?->isMember() ?? false;
     }
 
-    public function syncData(bool $toModel = false)
+    private function syncData(bool $toModel = false): void
     {
         if ($toModel) {
             $this->validate();
@@ -144,7 +148,8 @@ class General extends Component
             $this->description = $this->database->description;
             $this->mongoConf = $this->database->mongo_conf;
             $this->mongoInitdbRootUsername = $this->database->mongo_initdb_root_username;
-            $this->mongoInitdbRootPassword = $this->database->mongo_initdb_root_password;
+            $canSeeCredentials = auth()->user()?->can('update', $this->database) ?? false;
+            $this->mongoInitdbRootPassword = $canSeeCredentials ? $this->database->mongo_initdb_root_password : '';
             $this->mongoInitdbDatabase = $this->database->mongo_initdb_database;
             $this->image = $this->database->image;
             $this->portsMappings = $this->database->ports_mappings;
@@ -230,6 +235,7 @@ class General extends Component
             }
             $this->dispatch('databaseUpdated');
         } catch (\Throwable $e) {
+            $this->authorize('update', $this->database);
             $this->isPublic = ! $this->isPublic;
             $this->syncData(true);
 

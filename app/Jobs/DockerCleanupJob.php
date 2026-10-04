@@ -8,20 +8,20 @@ use App\Models\DockerCleanupExecution;
 use App\Models\Server;
 use App\Notifications\Server\DockerCleanupFailed;
 use App\Notifications\Server\DockerCleanupSuccess;
+use App\Services\ScheduledJobDeliveryService;
 use Carbon\Carbon;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeEncrypted;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
-use Illuminate\Queue\Middleware\WithoutOverlapping;
 use Illuminate\Queue\SerializesModels;
 
 class DockerCleanupJob implements ShouldBeEncrypted, ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
 
-    public $timeout = 600;
+    public $timeout = CleanupDocker::JOB_TIMEOUT;
 
     public $tries = 1;
 
@@ -29,22 +29,40 @@ class DockerCleanupJob implements ShouldBeEncrypted, ShouldQueue
 
     public ?DockerCleanupExecution $execution_log = null;
 
+    /**
+     * Shares the per-server lock with queued CleanupDocker runs, so two cleanups never run on
+     * one server at once. A scheduled run that finds the lock held marks its occurrence
+     * skipped (not missed); a manual run is dropped as before. The lock outlives the job
+     * timeout, so a new run cannot start while a timed-out run is still finishing.
+     */
     public function middleware(): array
     {
-        return [(new WithoutOverlapping('docker-cleanup-'.$this->server->uuid))->expireAfter(600)->dontRelease()];
+        return [
+            ScheduledJobDeliveryService::withoutOverlapping(CleanupDocker::overlapLockKey($this->server), $this->occurrenceUuid)
+                ->shared()
+                ->expireAfter(CleanupDocker::overlapLockExpiresAfter())
+                ->dontRelease(),
+        ];
     }
 
     public function __construct(
         public Server $server,
         public bool $manualCleanup = false,
         public bool $deleteUnusedVolumes = false,
-        public bool $deleteUnusedNetworks = false
+        public bool $deleteUnusedNetworks = false,
+        public ?string $occurrenceUuid = null,
     ) {
-        $this->onQueue('high');
+        $this->onQueue(maintenance_queue());
     }
 
     public function handle(): void
     {
+        if ($this->occurrenceUuid && ! app(ScheduledJobDeliveryService::class)->claim($this->occurrenceUuid, $this->job?->uuid() ?? $this->occurrenceUuid)) {
+            return;
+        }
+
+        $failed = false;
+
         try {
             $this->execution_log = DockerCleanupExecution::create([
                 'server_id' => $this->server->id,
@@ -138,6 +156,7 @@ class DockerCleanupJob implements ShouldBeEncrypted, ShouldQueue
                 event(new DockerCleanupDone($this->execution_log));
             }
         } catch (\Throwable $e) {
+            $failed = true;
             if ($this->execution_log) {
                 $this->execution_log->update([
                     'status' => 'failed',
@@ -148,11 +167,53 @@ class DockerCleanupJob implements ShouldBeEncrypted, ShouldQueue
             $this->server->team?->notify(new DockerCleanupFailed($this->server, 'Docker cleanup job failed with the following error: '.$e->getMessage()));
             throw $e;
         } finally {
+            if (! $failed && $this->occurrenceUuid) {
+                app(ScheduledJobDeliveryService::class)->complete($this->occurrenceUuid, $this->job?->uuid() ?? $this->occurrenceUuid);
+            }
+
             if ($this->execution_log) {
                 $this->execution_log->update([
                     'finished_at' => Carbon::now()->toImmutable(),
                 ]);
             }
         }
+    }
+
+    public function failed(?\Throwable $exception): void
+    {
+        if ($this->occurrenceUuid) {
+            app(ScheduledJobDeliveryService::class)->fail($this->occurrenceUuid, $this->job?->uuid() ?? $this->occurrenceUuid);
+        }
+
+        $execution = DockerCleanupExecution::query()
+            ->where('server_id', $this->server->id)
+            ->where('status', 'running')
+            ->whereNull('finished_at')
+            ->latest('id')
+            ->first();
+
+        if (! $execution) {
+            return;
+        }
+
+        $message = $exception?->getMessage() ?? 'Docker cleanup job failed without an exception.';
+
+        $updated = DockerCleanupExecution::query()
+            ->whereKey($execution->id)
+            ->where('status', 'running')
+            ->whereNull('finished_at')
+            ->update([
+                'status' => 'failed',
+                'message' => $message,
+                'finished_at' => Carbon::now()->toImmutable(),
+            ]);
+
+        if ($updated === 0) {
+            return;
+        }
+
+        $execution->refresh();
+        event(new DockerCleanupDone($execution));
+        $this->server->team?->notify(new DockerCleanupFailed($this->server, 'Docker cleanup job failed with the following error: '.$message));
     }
 }

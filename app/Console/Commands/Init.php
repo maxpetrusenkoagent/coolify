@@ -15,10 +15,10 @@ use App\Models\ScheduledTaskExecution;
 use App\Models\Server;
 use App\Models\StandalonePostgresql;
 use App\Models\User;
+use App\Support\ResourceStartActivity;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Artisan;
-use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Http;
 
 class Init extends Command
@@ -107,6 +107,16 @@ class Init extends Command
         }
 
         try {
+            $interruptedStartCount = ResourceStartActivity::failInterrupted();
+
+            if ($interruptedStartCount > 0) {
+                echo "Marked {$interruptedStartCount} interrupted database/service starts and database imports as failed\n";
+            }
+        } catch (\Throwable $e) {
+            echo "Could not cleanup interrupted database/service starts and database imports: {$e->getMessage()}\n";
+        }
+
+        try {
             $updatedTaskCount = ScheduledTaskExecution::where('status', 'running')->update([
                 'status' => 'failed',
                 'message' => 'Marked as failed during Coolify startup - job was interrupted',
@@ -161,10 +171,12 @@ class Init extends Command
 
     private function pullTemplatesFromCDN()
     {
-        $response = Http::retry(3, 1000)->get(config('constants.services.official'));
+        $response = Http::retry(3, 1000, throw: false)
+            ->timeout(60)
+            ->connectTimeout(10)
+            ->get(config('constants.services.official'));
         if ($response->successful()) {
-            $services = $response->json();
-            File::put(base_path('templates/'.config('constants.services.file_name')), json_encode($services));
+            store_service_templates_bundle($response->body());
         }
     }
 
@@ -245,10 +257,8 @@ class Init extends Command
                 $database = StandalonePostgresql::withTrashed()->find(0);
                 if ($database && $database->trashed()) {
                     $database->restore();
-                    $scheduledBackup = ScheduledDatabaseBackup::find(0);
-                    if (! $scheduledBackup) {
+                    if (! $database->scheduledBackups()->exists()) {
                         ScheduledDatabaseBackup::create([
-                            'id' => 0,
                             'enabled' => true,
                             'save_s3' => false,
                             'frequency' => '0 0 * * *',

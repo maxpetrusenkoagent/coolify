@@ -6,12 +6,15 @@ use App\Models\Application;
 use App\Models\Server;
 use App\Models\Service;
 use App\Support\ValidationPatterns;
+use Illuminate\Foundation\Auth\Access\AuthorizesRequests;
 use Illuminate\Support\Collection;
 use Livewire\Attributes\On;
 use Livewire\Component;
 
 class ExecuteContainerCommand extends Component
 {
+    use AuthorizesRequests;
+
     public $selected_container = 'default';
 
     public Collection $containers;
@@ -26,13 +29,15 @@ class ExecuteContainerCommand extends Component
 
     public bool $isConnecting = false;
 
+    public bool $containersLoaded = false;
+
     protected $rules = [
         'server' => 'required',
         'container' => 'required',
         'command' => 'required',
     ];
 
-    public function mount()
+    public function mount(): void
     {
         $this->parameters = get_route_parameters();
         $this->containers = collect();
@@ -40,6 +45,7 @@ class ExecuteContainerCommand extends Component
         if (data_get($this->parameters, 'application_uuid')) {
             $this->type = 'application';
             $this->resource = Application::ownedByCurrentTeam()->where('uuid', $this->parameters['application_uuid'])->firstOrFail();
+            $this->authorize('view', $this->resource);
             if ($this->resource->destination->server->isFunctional()) {
                 $this->servers = $this->servers->push($this->resource->destination->server);
             }
@@ -48,7 +54,6 @@ class ExecuteContainerCommand extends Component
                     $this->servers = $this->servers->push($server);
                 }
             }
-            $this->loadContainers();
         } elseif (data_get($this->parameters, 'database_uuid')) {
             $this->type = 'database';
             $resource = getResourceByUuid($this->parameters['database_uuid'], data_get(auth()->user()->currentTeam(), 'id'));
@@ -56,27 +61,36 @@ class ExecuteContainerCommand extends Component
                 abort(404);
             }
             $this->resource = $resource;
+            $this->authorize('view', $this->resource);
             if ($this->resource->destination->server->isFunctional()) {
                 $this->servers = $this->servers->push($this->resource->destination->server);
             }
-            $this->loadContainers();
         } elseif (data_get($this->parameters, 'service_uuid')) {
             $this->type = 'service';
             $this->resource = Service::ownedByCurrentTeam()->where('uuid', $this->parameters['service_uuid'])->firstOrFail();
+            $this->authorize('view', $this->resource);
+            if (! $this->resource->isRunning()) {
+                $this->containersLoaded = true;
+            }
             if ($this->resource->server->isFunctional()) {
                 $this->servers = $this->servers->push($this->resource->server);
             }
-            $this->loadContainers();
         } elseif (data_get($this->parameters, 'server_uuid')) {
             $this->type = 'server';
             $this->resource = Server::ownedByCurrentTeam()->where('uuid', $this->parameters['server_uuid'])->firstOrFail();
+            $this->authorize('view', $this->resource);
             $this->servers = $this->servers->push($this->resource);
+            $this->containersLoaded = true;
         }
         $this->servers = $this->servers->sortByDesc(fn ($server) => $server->isTerminalEnabled());
     }
 
-    public function loadContainers()
+    public function loadContainers(): void
     {
+        if ($this->containersLoaded) {
+            return;
+        }
+
         foreach ($this->servers as $server) {
             if (data_get($this->parameters, 'application_uuid')) {
                 if ($server->isSwarm()) {
@@ -86,7 +100,7 @@ class ExecuteContainerCommand extends Component
                         ],
                     ]);
                 } else {
-                    $containers = getCurrentApplicationContainerStatus($server, $this->resource->id, includePullrequests: true);
+                    $containers = getCurrentApplicationContainerStatus($server, $this->resource, includePullrequests: true);
                 }
                 foreach ($containers as $container) {
                     // if container state is running
@@ -137,8 +151,19 @@ class ExecuteContainerCommand extends Component
         });
 
         if ($this->containers->count() === 1) {
-            $this->selected_container = data_get($this->containers->first(), 'container.Names');
+            $this->selected_container = $this->containerTarget($this->containers->first());
+            $this->connectToContainer();
+        } elseif ($this->containers->count() > 1) {
+            // The terminal was rendered with auto-start before the containers were known.
+            $this->dispatch(Terminal::AUTO_START_CANCELLED_EVENT)->to(Terminal::class);
         }
+
+        $this->containersLoaded = true;
+    }
+
+    private function containerTarget(array $container): string
+    {
+        return data_get($container, 'server.uuid').':'.data_get($container, 'container.Names');
     }
 
     public function updatedSelectedContainer()
@@ -152,7 +177,9 @@ class ExecuteContainerCommand extends Component
     public function connectToServer()
     {
         try {
+            $this->authorize('canAccessTerminal');
             $server = $this->servers->first();
+            $this->authorize('view', $server);
             if ($server->isForceDisabled()) {
                 throw new \RuntimeException('Server is disabled.');
             }
@@ -166,7 +193,7 @@ class ExecuteContainerCommand extends Component
             // Dispatch a frontend event to ensure terminal gets focus after connection
             $this->dispatch('terminal-should-focus');
         } catch (\Throwable $e) {
-            return handleError($e, $this);
+            $this->failTerminalSession(Terminal::sessionFailureMessage($e));
         } finally {
             $this->isConnecting = false;
         }
@@ -176,18 +203,19 @@ class ExecuteContainerCommand extends Component
     public function connectToContainer()
     {
         if ($this->selected_container === 'default') {
-            $this->dispatch('error', 'Please select a container.');
+            $this->failTerminalSession('Please select a container.');
 
             return;
         }
         try {
+            $this->authorize('canAccessTerminal');
             // Validate container name format
-            if (! ValidationPatterns::isValidContainerName($this->selected_container)) {
+            if (! ValidationPatterns::isValidContainerName(str($this->selected_container)->after(':')->value())) {
                 throw new \InvalidArgumentException('Invalid container name format');
             }
 
             // Verify container exists in our allowed list
-            $container = collect($this->containers)->firstWhere('container.Names', $this->selected_container);
+            $container = $this->containers->first(fn ($candidate) => $this->containerTarget($candidate) === $this->selected_container);
             if (is_null($container)) {
                 throw new \RuntimeException('Container not found.');
             }
@@ -197,6 +225,8 @@ class ExecuteContainerCommand extends Component
             if (! $server || ! $server instanceof Server) {
                 throw new \RuntimeException('Invalid server configuration.');
             }
+
+            $this->authorize('view', $server);
 
             if ($server->isForceDisabled()) {
                 throw new \RuntimeException('Server is disabled.');
@@ -224,10 +254,18 @@ class ExecuteContainerCommand extends Component
             // Dispatch a frontend event to ensure terminal gets focus after connection
             $this->dispatch('terminal-should-focus');
         } catch (\Throwable $e) {
-            return handleError($e, $this);
+            $this->failTerminalSession(Terminal::sessionFailureMessage($e));
         } finally {
             $this->isConnecting = false;
         }
+    }
+
+    /**
+     * Stop the terminal "connecting…" state and show why. The terminal also shows the toast.
+     */
+    private function failTerminalSession(string $message): void
+    {
+        $this->dispatch(Terminal::SESSION_FAILED_EVENT, message: $message)->to(Terminal::class);
     }
 
     public function render()

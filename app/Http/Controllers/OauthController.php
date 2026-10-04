@@ -2,58 +2,76 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\OauthLoginException;
 use App\Models\OauthSetting;
-use App\Models\User;
-use Illuminate\Support\Facades\Auth;
+use App\Services\Auth\OauthLoginService;
+use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
 class OauthController extends Controller
 {
     public function redirect(string $provider)
     {
-        $oauth_setting = OauthSetting::firstWhere('provider', $provider);
-        if (! $oauth_setting || ! $oauth_setting->couldBeEnabled() || ! $oauth_setting->enabled) {
-            abort(403, 'OAuth provider is not enabled.');
-        }
+        $oauthSetting = $this->enabledProvider($provider);
+        $socialiteProvider = get_socialite_provider($oauthSetting->provider);
 
-        $socialite_provider = get_socialite_provider($provider);
-
-        return $socialite_provider->redirect();
+        return $socialiteProvider->redirect();
     }
 
-    public function callback(string $provider)
+    public function callback(string $provider, OauthLoginService $oauthLoginService)
     {
-        $oauth_setting = OauthSetting::firstWhere('provider', $provider);
-        if (! $oauth_setting || ! $oauth_setting->couldBeEnabled() || ! $oauth_setting->enabled) {
-            abort(403, 'OAuth provider is not enabled.');
-        }
+        // Check enabled before try block to allow 403 abort instead of redirect to login
+        $oauthSetting = $this->enabledProvider($provider);
 
         try {
-            $oauthUser = get_socialite_provider($provider)->user();
-            $email = trim((string) $oauthUser->email);
-            if ($email === '') {
-                abort(403, 'OAuth provider did not return an email address');
-            }
-            $email = strtolower($email);
-            $user = User::whereEmail($email)->first();
-            if (! $user) {
-                $settings = instanceSettings();
-                if (! $settings->is_registration_enabled) {
-                    abort(403, 'Registration is disabled');
-                }
+            $oauthUser = get_socialite_provider($oauthSetting->provider)->user();
+            $user = $oauthLoginService->login($oauthSetting->provider, $oauthUser, $oauthSetting);
 
-                $user = User::create([
-                    'name' => $oauthUser->name,
-                    'email' => $email,
-                ]);
+            if ($oauthLoginService->requiresTwoFactorChallenge($user)) {
+                return redirect()->route('two-factor.login');
             }
-            Auth::login($user);
 
             return redirect('/');
         } catch (\Exception $e) {
-            $errorCode = $e instanceof HttpException ? 'auth.failed' : 'auth.failed.callback';
+            $this->logCallbackFailure($provider, $e);
+
+            $errorCode = match (true) {
+                $e instanceof OauthLoginException => $e->userMessageKey,
+                $e instanceof HttpException => 'auth.failed.oauth',
+                default => 'auth.failed.callback',
+            };
 
             return redirect()->route('login')->withErrors([__($errorCode)]);
         }
+    }
+
+    private function logCallbackFailure(string $provider, \Throwable $exception): void
+    {
+        auditLog('auth.oauth.callback_failed', [
+            'provider' => $provider,
+            'exception_class' => $exception::class,
+            'reason' => $exception instanceof HttpException ? 'access_denied' : 'callback_error',
+        ], 'warning');
+        Log::error('OAuth callback failed.', [
+            'provider' => $provider,
+            'exception_class' => $exception::class,
+            'exception_message' => $exception->getMessage(),
+            'request_error' => request()->query('error'),
+            'request_error_description' => request()->query('error_description'),
+            'has_code' => request()->query->has('code'),
+            'has_state' => request()->query->has('state'),
+            'ip' => request()->ip(),
+            'exception' => $exception,
+        ]);
+    }
+
+    private function enabledProvider(string $provider): OauthSetting
+    {
+        $oauthSetting = OauthSetting::where('provider', $provider)->first();
+        if (! $oauthSetting || ! $oauthSetting->enabled || ! $oauthSetting->couldBeEnabled()) {
+            throw new HttpException(403, 'OAuth provider is not enabled');
+        }
+
+        return $oauthSetting;
     }
 }

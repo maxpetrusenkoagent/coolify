@@ -17,6 +17,9 @@ class ConfigurationDiffer
      */
     private const IGNORED_KEYS = ['build.docker_compose'];
 
+    /** @var array<int, string> */
+    private const DYNAMIC_SECTIONS = ['environment', 'storage'];
+
     /**
      * @param  array<string, mixed>  $previousSnapshot
      * @param  array<string, mixed>  $currentSnapshot
@@ -35,6 +38,12 @@ class ConfigurationDiffer
 
             $previous = $previousItems[$key] ?? null;
             $current = $currentItems[$key] ?? null;
+
+            // Static settings missing from an older snapshot were newly tracked, not changed.
+            // Without any previous snapshot (legacy fallback), every setting is reported.
+            if ($previous === null && $previousItems !== [] && ! in_array(data_get($current, 'section'), self::DYNAMIC_SECTIONS, true)) {
+                continue;
+            }
 
             if (($previous['compare_value'] ?? null) === ($current['compare_value'] ?? null)) {
                 continue;
