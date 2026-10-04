@@ -19,10 +19,13 @@ jobs:
           max-failures: 4
 
           # PR Branch Checks
-          allowed-target-branches: ""
+          allowed-target-branches: "next"
           blocked-target-branches: ""
           allowed-source-branches: ""
-          blocked-source-branches: ""
+          blocked-source-branches: |
+            main
+            master
+            v4.x
 
           # PR Quality Checks
           max-negative-reactions: 0
