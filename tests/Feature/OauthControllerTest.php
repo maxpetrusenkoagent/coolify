@@ -645,6 +645,7 @@ it('rejects redirect requests for a disabled provider', function () {
 });
 
 it('rejects callback requests for a disabled provider', function () {
+    $this->withoutVite();
     OauthSetting::where('provider', 'google')->update(['enabled' => false]);
 
     $this->from('/login')->get(route('auth.callback', 'google'))->assertStatus(403);
